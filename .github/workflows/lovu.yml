@@ -1,4 +1,5 @@
 name: Build APK
+
 on:
   push:
   workflow_dispatch:
@@ -8,75 +9,108 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Find project (root / subfolder / zip)
+      - name: Find project
         id: find
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
+          echo "Workspace contents:"
+          ls -la
           DIR=""
+
           if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
             DIR="$PWD"
-          else
-            S=$(find . -maxdepth 4 -name 'settings.gradle.kts' -o -maxdepth 4 -name 'settings.gradle' | grep -v '/\.git/' | head -1 || true)
-            if [ -n "$S" ]; then
-              DIR="\( (cd " \)(dirname "$S")" && pwd)"
-            else
-              Z=$(find . -maxdepth 3 -iname '*.zip' | grep -v '/\.git/' | head -1 || true)
-              if [ -z "$Z" ]; then
-                echo "No project or zip found in repo"
-                exit 1
-              fi
-              mkdir -p /tmp/proj
-              unzip -q -o "$Z" -d /tmp/proj
-              S=$(find /tmp/proj -name 'settings.gradle.kts' -o -name 'settings.gradle' | head -1 || true)
-              if [ -z "$S" ]; then
-                echo "settings.gradle not found inside zip"
-                exit 1
-              fi
-              DIR="\( (cd " \)(dirname "$S")" && pwd)"
+            echo "Found project at repo root"
+          fi
+
+          if [ -z "$DIR" ]; then
+            F1=$(find . -maxdepth 5 -type f -name settings.gradle.kts 2>/dev/null | head -1 || true)
+            F2=$(find . -maxdepth 5 -type f -name settings.gradle 2>/dev/null | head -1 || true)
+            if [ -n "$F1" ]; then
+              DIR=$(cd "$(dirname "$F1")" && pwd)
+              echo "Found via $F1 -> $DIR"
+            elif [ -n "$F2" ]; then
+              DIR=$(cd "$(dirname "$F2")" && pwd)
+              echo "Found via $F2 -> $DIR"
             fi
           fi
+
+          if [ -z "$DIR" ]; then
+            Z=$(find . -maxdepth 4 -type f -iname "*.zip" 2>/dev/null | head -1 || true)
+            if [ -n "$Z" ]; then
+              echo "Extracting zip: $Z"
+              mkdir -p "$RUNNER_TEMP/proj"
+              unzip -q -o "$Z" -d "$RUNNER_TEMP/proj"
+              F1=$(find "$RUNNER_TEMP/proj" -type f -name settings.gradle.kts 2>/dev/null | head -1 || true)
+              F2=$(find "$RUNNER_TEMP/proj" -type f -name settings.gradle 2>/dev/null | head -1 || true)
+              if [ -n "$F1" ]; then
+                DIR=$(cd "$(dirname "$F1")" && pwd)
+              elif [ -n "$F2" ]; then
+                DIR=$(cd "$(dirname "$F2")" && pwd)
+              fi
+              echo "Found inside zip -> $DIR"
+            fi
+          fi
+
+          if [ -z "$DIR" ]; then
+            echo "ERROR: No Android project found"
+            find . -maxdepth 4 -type f | head -80
+            exit 1
+          fi
+
           echo "Project dir: $DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare Android SDK (preinstalled on runner)
+      - name: Write local.properties
+        shell: bash
         run: |
-          echo "sdk.dir=\( ANDROID_HOME" > " \){{ steps.find.outputs.dir }}/local.properties"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+          set -euo pipefail
+          echo "sdk.dir=${ANDROID_HOME}" > "${{ steps.find.outputs.dir }}/local.properties"
+          cat "${{ steps.find.outputs.dir }}/local.properties"
 
-      - uses: gradle/actions/setup-gradle@v3
+      - name: Accept SDK licenses
+        shell: bash
+        run: |
+          set +e
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1
+          exit 0
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: 8.7
 
-      - name: Unit tests (non-blocking)
+      - name: Unit tests
         continue-on-error: true
         working-directory: ${{ steps.find.outputs.dir }}
-        run: gradle testDebugUnitTest --no-daemon
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build debug APK
-        shell: bash
         working-directory: ${{ steps.find.outputs.dir }}
+        shell: bash
         run: |
-          set -o pipefail
-          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+          set -euo pipefail
+          gradle assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
 
-      - name: Show only the errors
+      - name: Print Kotlin errors
         if: failure()
-        shell: bash
         working-directory: ${{ steps.find.outputs.dir }}
+        shell: bash
         run: |
-          echo "=== KOTLIN ERRORS ==="
-          grep -E "^e: " build.log | head -40 || true
-          echo "=== WHAT WENT WRONG ==="
-          grep -A6 "What went wrong" build.log | head -30 || true
+          echo "=== e: lines ==="
+          grep -E "^e: " build.log | head -50 || true
+          echo "=== What went wrong ==="
+          grep -A8 "What went wrong" build.log | head -40 || true
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -85,10 +119,13 @@ jobs:
           path: ${{ steps.find.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
-      - name: Upload build reports (only on failure)
+      - name: Upload reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-reports
-          path: ${{ steps.find.outputs.dir }}/app/build/reports
+          path: |
+            ${{ steps.find.outputs.dir }}/app/build/reports
+            ${{ steps.find.outputs.dir }}/build.log
           if-no-files-found: ignore
+          
