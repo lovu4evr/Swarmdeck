@@ -17,22 +17,29 @@ jobs:
 
       - name: Find project (root / subfolder / zip)
         id: find
+        shell: bash
         run: |
           set -e
           DIR=""
           if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
             DIR="$PWD"
           else
-            S=$(find . -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' | head -1)
+            S=$(find . -maxdepth 4 -name 'settings.gradle.kts' -o -maxdepth 4 -name 'settings.gradle' | grep -v '/\.git/' | head -1 || true)
             if [ -n "$S" ]; then
               DIR="\( (cd " \)(dirname "$S")" && pwd)"
             else
-              Z=$(find . -maxdepth 3 -iname '*.zip' -not -path './.git/*' | head -1)
-              if [ -z "$Z" ]; then echo "No project or zip found in repo"; exit 1; fi
+              Z=$(find . -maxdepth 3 -iname '*.zip' | grep -v '/\.git/' | head -1 || true)
+              if [ -z "$Z" ]; then
+                echo "No project or zip found in repo"
+                exit 1
+              fi
               mkdir -p /tmp/proj
               unzip -q -o "$Z" -d /tmp/proj
-              S=$(find /tmp/proj \( -name settings.gradle.kts -o -name settings.gradle \) | head -1)
-              if [ -z "$S" ]; then echo "settings.gradle not found inside zip"; exit 1; fi
+              S=$(find /tmp/proj -name 'settings.gradle.kts' -o -name 'settings.gradle' | head -1 || true)
+              if [ -z "$S" ]; then
+                echo "settings.gradle not found inside zip"
+                exit 1
+              fi
               DIR="\( (cd " \)(dirname "$S")" && pwd)"
             fi
           fi
